@@ -64,12 +64,13 @@ class StateUI():
             self.show_user_message("APP: HAIII :3")
         elif command == "/help":
             self.show_user_message(
-                "APP: Available commands: /help /hello /roll (/r) <NdM> /status /accept /reject /kick <username> /ban <ip address> /unban <ip address>"
+                "APP: Available commands: /help /hello /roll (/r) <NdM> /level /status /accept /reject /kick <username> /ban <ip address> /unban <ip address>"
             )
         elif command.split(maxsplit=1)[0] in (
             "/roll",
             "/r",
             "/status",
+            "/level",
             "/accept",
             "/reject",
             "/kick",

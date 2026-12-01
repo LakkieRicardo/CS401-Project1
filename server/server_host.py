@@ -18,6 +18,7 @@ from shared.networking import (
     decode_chat_message,
     encode_chat_message,
     encode_health_update,
+    encode_level_image,
     extract_complete_messages,
 )
 
@@ -105,6 +106,7 @@ class ServerHost(NetworkInterface):
         self._client_conns: dict[UUID, ClientConnection] = {}
         self._pending_conn_order: deque[UUID] = deque()
         self._banned_ips: set[str] = set()
+        self._level_image_message: bytes | None = None
         self._connections_lock = threading.Lock()
         self._serving = threading.Event()
         self._server = _ThreadedTCPServer((host, port), self)
@@ -221,6 +223,8 @@ class ServerHost(NetworkInterface):
                         accepted_client.max_health,
                     )
                 )
+                if self._level_image_message is not None:
+                    accepted_client.connection.sendall(self._level_image_message)
         except OSError:
             self._remove_connection(accepted_client.client_id)
             accepted_client.connection.close()
@@ -422,6 +426,15 @@ class ServerHost(NetworkInterface):
                     ]
                 for client_id in stale_ids:
                     self._remove_connection(client_id)
+
+    def set_level_image(self, image_data: bytes) -> bool:
+        try:
+            message = encode_level_image(image_data)
+        except ValueError:
+            return False
+        self._level_image_message = message
+        self.send_message(message)
+        return True
 
     def receive_message(self, buffer_size: int = 1024) -> bytes:
         return self._incoming_messages.get()

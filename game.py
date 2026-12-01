@@ -57,8 +57,7 @@ while running:
 
     game_state.process_network_messages()
     manager.update(time_delta)
-    # fill the screen with a color to wipe away anything from last frame
-    screen.fill("black")
+    game_state.draw_background(screen)
     manager.draw_ui(screen)
     pygame.display.flip()
 

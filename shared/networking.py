@@ -10,6 +10,8 @@ ConnectionCancelledCallback = Callable[[UUID, str, str], None]
 DisconnectCallback = Callable[[OSError | None], None]
 CHAT_MESSAGE_TYPE = 0
 HEALTH_UPDATE_TYPE = 1
+LEVEL_IMAGE_TYPE = 2
+MAX_LEVEL_IMAGE_SIZE = 16 * 1024 * 1024
 
 
 def encode_chat_message(message: str) -> bytes:
@@ -49,6 +51,29 @@ def decode_health_update(message: bytes) -> tuple[int, int] | None:
     return current_health, max_health
 
 
+def encode_level_image(image_data: bytes) -> bytes:
+    if (
+        not isinstance(image_data, bytes)
+        or not image_data
+        or len(image_data) > MAX_LEVEL_IMAGE_SIZE
+    ):
+        raise ValueError("Level images must be between 1 byte and 16 MiB.")
+    return bytes((LEVEL_IMAGE_TYPE,)) + len(image_data).to_bytes(4, "big") + image_data
+
+
+def decode_level_image(message: bytes) -> bytes | None:
+    if len(message) < 5 or message[0] != LEVEL_IMAGE_TYPE:
+        return None
+    image_size = int.from_bytes(message[1:5], "big")
+    if (
+        image_size == 0
+        or image_size > MAX_LEVEL_IMAGE_SIZE
+        or len(message) != 5 + image_size
+    ):
+        return None
+    return message[5:]
+
+
 def extract_complete_messages(pending: bytearray) -> tuple[bytes, ...]:
     messages = []
     while pending:
@@ -63,6 +88,18 @@ def extract_complete_messages(pending: bytearray) -> tuple[bytes, ...]:
                 break
             messages.append(bytes(pending[:9]))
             del pending[:9]
+        elif pending[0] == LEVEL_IMAGE_TYPE:
+            if len(pending) < 5:
+                break
+            image_size = int.from_bytes(pending[1:5], "big")
+            if image_size == 0 or image_size > MAX_LEVEL_IMAGE_SIZE:
+                del pending[0]
+                continue
+            frame_size = 5 + image_size
+            if len(pending) < frame_size:
+                break
+            messages.append(bytes(pending[:frame_size]))
+            del pending[:frame_size]
         else:
             del pending[0]
     return tuple(messages)
@@ -121,6 +158,9 @@ class NetworkInterface(ABC):
         return None
 
     def roll_dice(self, username: str, notation: str) -> bool:
+        return False
+
+    def set_level_image(self, image_data: bytes) -> bool:
         return False
 
     def ban_ip(self, ip_address: str) -> tuple[tuple[str, str], ...] | None:

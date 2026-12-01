@@ -1,11 +1,18 @@
+import math
+from io import BytesIO
+from pathlib import Path
 from server.server_ui import ServerStateUI
 from client.client_ui import ClientStateUI
+import pygame
 from .networking import (
     CHAT_MESSAGE_TYPE,
     HEALTH_UPDATE_TYPE,
+    LEVEL_IMAGE_TYPE,
+    MAX_LEVEL_IMAGE_SIZE,
     NetworkInterface,
     decode_chat_message,
     decode_health_update,
+    decode_level_image,
     encode_chat_message,
 )
 from queue import Empty, SimpleQueue
@@ -27,12 +34,16 @@ class GameState():
         self._client_connection_factory = client_connection_factory
         self.message_history: list[str] = []
         self._incoming_network_messages: SimpleQueue[bytes] = SimpleQueue()
+        self._incoming_level_images: SimpleQueue[bytes] = SimpleQueue()
         self._incoming_health_updates: SimpleQueue[tuple[int, int]] = SimpleQueue()
         self._incoming_disconnects: SimpleQueue[OSError | None] = SimpleQueue()
         self._incoming_connection_requests: SimpleQueue[tuple[UUID, str, str]] = SimpleQueue()
         self._incoming_connection_cancellations: SimpleQueue[tuple[UUID, str, str]] = SimpleQueue()
         self.current_health: int | None = None
         self.max_health: int | None = None
+        self.level_image: pygame.Surface | None = None
+        self._scaled_level_background: pygame.Surface | None = None
+        self._scaled_background_size: tuple[int, int] | None = None
         self.network_interface = None
         if exec_mode == "server":
             self.ui_state = ServerStateUI(pygame_ui_manager, self)
@@ -67,6 +78,12 @@ class GameState():
 
     def handle_network_message(self, message: bytes) -> None:
         if not message:
+            return
+        if message[0] == LEVEL_IMAGE_TYPE:
+            if self.exec_mode == "connect":
+                image_data = decode_level_image(message)
+                if image_data is not None:
+                    self._incoming_level_images.put(image_data)
             return
         if message[0] == HEALTH_UPDATE_TYPE:
             if self.exec_mode == "connect":
@@ -115,6 +132,17 @@ class GameState():
                 history_changed = True
         while True:
             try:
+                image_data = self._incoming_level_images.get_nowait()
+            except Empty:
+                break
+            try:
+                image = pygame.image.load(BytesIO(image_data)).convert_alpha()
+            except (OSError, pygame.error):
+                self.ui_state.show_user_message("Received an invalid level image.")
+            else:
+                self._set_level_image(image)
+        while True:
+            try:
                 current_health, max_health = self._incoming_health_updates.get_nowait()
             except Empty:
                 break
@@ -134,6 +162,97 @@ class GameState():
             self.ui_state.show_message_history(self.message_history)
         if self.exec_mode == "server":
             self.ui_state.refresh_player_list()
+
+    def _set_level_image(self, image: pygame.Surface) -> None:
+        self.level_image = image
+        self._scaled_level_background = None
+        self._scaled_background_size = None
+
+    def draw_background(self, screen: pygame.Surface) -> None:
+        screen.fill("black")
+        if self.level_image is None:
+            return
+        screen_size = screen.get_size()
+        if (
+            self._scaled_level_background is None
+            or self._scaled_background_size != screen_size
+        ):
+            screen_width, screen_height = screen_size
+            image_width, image_height = self.level_image.get_size()
+            scale = max(
+                screen_width / image_width,
+                screen_height / image_height,
+            )
+            scaled_size = (
+                math.ceil(image_width * scale),
+                math.ceil(image_height * scale),
+            )
+            scaled_image = pygame.transform.smoothscale(
+                self.level_image, scaled_size
+            )
+            crop = pygame.Rect(
+                (scaled_size[0] - screen_width) // 2,
+                (scaled_size[1] - screen_height) // 2,
+                screen_width,
+                screen_height,
+            )
+            self._scaled_level_background = scaled_image.subsurface(crop).copy()
+            self._scaled_background_size = screen_size
+        screen.blit(self._scaled_level_background, (0, 0))
+
+    def _select_level_image(self) -> None:
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+        except ImportError:
+            self.ui_state.show_user_message("The image file picker is unavailable.")
+            return
+
+        root = None
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            image_path = filedialog.askopenfilename(
+                parent=root,
+                title="Select level background",
+                filetypes=(
+                    ("Image files", "*.png *.jpg *.jpeg"),
+                    ("PNG images", "*.png"),
+                    ("JPEG images", "*.jpg *.jpeg"),
+                ),
+            )
+        except tk.TclError:
+            self.ui_state.show_user_message("Could not open the image file picker.")
+            return
+        finally:
+            if root is not None:
+                try:
+                    root.destroy()
+                except tk.TclError:
+                    pass
+
+        if not image_path:
+            return
+        path = Path(image_path)
+        if path.suffix.lower() not in (".png", ".jpg", ".jpeg"):
+            self.ui_state.show_user_message("Choose a PNG or JPG image.")
+            return
+        try:
+            with path.open("rb") as image_file:
+                image_data = image_file.read(MAX_LEVEL_IMAGE_SIZE + 1)
+            if len(image_data) > MAX_LEVEL_IMAGE_SIZE:
+                self.ui_state.show_user_message("Level images must be 16 MiB or smaller.")
+                return
+            image = pygame.image.load(BytesIO(image_data), path.name).convert_alpha()
+        except (OSError, pygame.error):
+            self.ui_state.show_user_message("Could not load the selected image.")
+            return
+
+        if not self.network_interface.set_level_image(image_data):
+            self.ui_state.show_user_message("Could not send the selected level image.")
+            return
+        self._set_level_image(image)
+        self.ui_state.show_user_message(f"Loaded level background: {path.name}")
 
     def process_command(self, command: str) -> None:
         command_parts = command.split(maxsplit=1)
@@ -167,6 +286,15 @@ class GameState():
                     self.ui_state.show_user_message(
                         f"Server is running on port {address[1]}."
                     )
+            return
+
+        if command_name == "/level":
+            if self.exec_mode != "server" or self.network_interface is None:
+                self.ui_state.show_user_message("Only the server can use /level.")
+            elif argument:
+                self.ui_state.show_user_message("Usage: /level")
+            else:
+                self._select_level_image()
             return
 
         if self.exec_mode != "server" or self.network_interface is None:
