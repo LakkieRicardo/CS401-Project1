@@ -10,6 +10,55 @@ class ClientStateUI(StateUI):
 
     def __init__(self, manager: pygame_gui.UIManager, game_state: "GameState"):
         super().__init__(manager, game_state)
+        self.chat_panel.hide()
+        self.join_panel = pygame_gui.elements.UIPanel(
+            relative_rect=pygame.Rect(360, 150, 560, 420),
+            manager=manager,
+            object_id="#join_panel",
+        )
+        self.join_title = pygame_gui.elements.UILabel(
+            relative_rect=pygame.Rect(16, 12, 528, 30),
+            text="CHOOSE A CHARACTER",
+            manager=manager,
+            container=self.join_panel,
+        )
+        self.join_status = pygame_gui.elements.UILabel(
+            relative_rect=pygame.Rect(16, 44, 528, 28),
+            text="Continue a saved character or create a new one.",
+            manager=manager,
+            container=self.join_panel,
+        )
+        self.saved_player_options = pygame_gui.elements.UIScrollingContainer(
+            relative_rect=pygame.Rect(12, 78, 536, 324),
+            manager=manager,
+            container=self.join_panel,
+            starting_height=324,
+            allow_scroll_x=False,
+            allow_scroll_y=True,
+        )
+        self._saved_player_buttons = {}
+        self.create_new_character_button = None
+        self.new_character_field = pygame_gui.elements.UITextEntryLine(
+            relative_rect=pygame.Rect(16, 100, 528, 44),
+            manager=manager,
+            container=self.join_panel,
+            placeholder_text="Character name",
+        )
+        self.submit_new_character_button = pygame_gui.elements.UIButton(
+            relative_rect=pygame.Rect(340, 348, 204, 40),
+            text="Join with new character",
+            manager=manager,
+            container=self.join_panel,
+        )
+        self.back_to_characters_button = pygame_gui.elements.UIButton(
+            relative_rect=pygame.Rect(16, 348, 120, 40),
+            text="Back",
+            manager=manager,
+            container=self.join_panel,
+        )
+        self.new_character_field.hide()
+        self.submit_new_character_button.hide()
+        self.back_to_characters_button.hide()
         self.health_panel = pygame_gui.elements.UIPanel(
             relative_rect=pygame.Rect(0, 0, 320, 112),
             manager=manager,
@@ -84,28 +133,18 @@ class ClientStateUI(StateUI):
             object_id="#health_bar",
         )
         self.character_value_fields = {}
-        self.skill_check_buttons = {}
         for index, field_name in enumerate(CHARACTER_SHEET_FIELDS):
             row_y = 72 + index * 44
             field_label = pygame_gui.elements.UILabel(
-            relative_rect=pygame.Rect(12, row_y, 92, 36),
+                relative_rect=pygame.Rect(12, row_y, 108, 36),
                 text=f"{field_name}:",
                 manager=manager,
                 container=self.character_sheet_container,
             )
             field_label.text_horiz_alignment = "left"
             field_label.rebuild()
-            skill_check_button = pygame_gui.elements.UIButton(
-                relative_rect=pygame.Rect(106, row_y + 3, 28, 30),
-                text="X",
-                manager=manager,
-                container=self.character_sheet_container,
-                object_id="#skill_check_button",
-            )
-            skill_check_button.tool_tip_text = f"{field_name.title()} skill check"
-            self.skill_check_buttons[field_name] = skill_check_button
             self.character_value_fields[field_name] = pygame_gui.elements.UITextEntryLine(
-                relative_rect=pygame.Rect(140, row_y, 152, 36),
+                relative_rect=pygame.Rect(124, row_y, 168, 36),
                 initial_text="--",
                 manager=manager,
                 container=self.character_sheet_container,
@@ -137,14 +176,84 @@ class ClientStateUI(StateUI):
         )
         self.game_state.request_character_value_change(field_index, value_text)
 
+    def show_join_options(self, players: tuple[tuple[object, str], ...]) -> None:
+        self._saved_player_buttons = {}
+        self.saved_player_options.kill()
+        starting_height = max(324, 12 + (len(players) + 1) * 48)
+        self.saved_player_options = pygame_gui.elements.UIScrollingContainer(
+            relative_rect=pygame.Rect(12, 78, 536, 324),
+            manager=self.manager,
+            container=self.join_panel,
+            starting_height=starting_height,
+            allow_scroll_x=False,
+            allow_scroll_y=True,
+        )
+        for index, (player_id, username) in enumerate(players):
+            button = pygame_gui.elements.UIButton(
+                relative_rect=pygame.Rect(8, 8 + index * 48, 500, 40),
+                text=f"Continue as {username} [{str(player_id)[:8]}]",
+                manager=self.manager,
+                container=self.saved_player_options,
+            )
+            self._saved_player_buttons[button] = player_id
+        self.create_new_character_button = pygame_gui.elements.UIButton(
+            relative_rect=pygame.Rect(8, 8 + len(players) * 48, 500, 40),
+            text="Create a new character",
+            manager=self.manager,
+            container=self.saved_player_options,
+        )
+        self.saved_player_options.show()
+        self.new_character_field.hide()
+        self.submit_new_character_button.hide()
+        self.back_to_characters_button.hide()
+        self.join_panel.show()
+
+    def show_join_error(self, message: str) -> None:
+        self.join_status.set_text(message)
+        self.join_panel.show()
+
+    def show_join_request_sent(self) -> None:
+        self.join_panel.hide()
+        self.chat_panel.show()
+        self.show_user_message("Join request sent. Waiting for server approval.")
+
+    def _show_new_character_form(self) -> None:
+        self.saved_player_options.hide()
+        self.new_character_field.set_text("")
+        self.new_character_field.show()
+        self.submit_new_character_button.show()
+        self.back_to_characters_button.show()
+        self.join_status.set_text("Enter a username for your new character.")
+        self.new_character_field.focus()
+
+    def _submit_new_character(self) -> bool:
+        username = self.new_character_field.get_text().strip()
+        if not username:
+            self.join_status.set_text("Enter a character name to continue.")
+            return True
+        return self.game_state.submit_join_choice(None, username)
+
     def process_events(self, event) -> bool:
         if event.type == pygame_gui.UI_BUTTON_PRESSED:
-            for field_index, (field_name, button) in enumerate(
-                self.skill_check_buttons.items()
-            ):
-                if event.ui_element == button:
-                    self.game_state.request_skill_check(field_index)
-                    return True
+            if event.ui_element == self.create_new_character_button:
+                self._show_new_character_form()
+                return True
+            if event.ui_element == self.submit_new_character_button:
+                return self._submit_new_character()
+            if event.ui_element == self.back_to_characters_button:
+                self.show_join_options(
+                    self.game_state.network_interface.available_saved_players
+                )
+                return True
+            player_id = self._saved_player_buttons.get(event.ui_element)
+            if player_id is not None:
+                return self.game_state.submit_join_choice(player_id)
+        if (
+            self.new_character_field.is_focused
+            and event.type == pygame.KEYDOWN
+            and event.key in (pygame.K_RETURN, pygame.K_KP_ENTER)
+        ):
+            return self._submit_new_character()
         if event.type == pygame.KEYDOWN and event.key in (
             pygame.K_RETURN,
             pygame.K_KP_ENTER,

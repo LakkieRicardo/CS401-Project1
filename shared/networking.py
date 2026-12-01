@@ -1,3 +1,4 @@
+import json
 import socket
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -14,8 +15,10 @@ HEALTH_UPDATE_TYPE = 1
 LEVEL_IMAGE_TYPE = 2
 CHARACTER_SHEET_TYPE = 3
 CHARACTER_SHEET_UPDATE_REQUEST_TYPE = 4
-SKILL_CHECK_REQUEST_TYPE = 5
+JOIN_OPTIONS_TYPE = 5
+JOIN_CHOICE_TYPE = 6
 MAX_LEVEL_IMAGE_SIZE = 16 * 1024 * 1024
+MAX_JOIN_OPTIONS_SIZE = 1024 * 1024
 CHARACTER_SHEET_FIELDS = (
     "constitution",
     "strength",
@@ -126,20 +129,72 @@ def decode_character_sheet_update_request(
     return message[1], message[3:].decode("utf-8", errors="replace")
 
 
-def encode_skill_check_request(field_index: int) -> bytes:
-    if type(field_index) is not int or not 0 <= field_index < len(CHARACTER_SHEET_FIELDS):
-        raise ValueError("Skill check field index is invalid.")
-    return bytes((SKILL_CHECK_REQUEST_TYPE, field_index))
+def encode_join_options(players: tuple[tuple[UUID, str], ...]) -> bytes:
+    payload = json.dumps(
+        [
+            {"uuid": str(player_id), "username": username}
+            for player_id, username in players
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    if len(payload) > MAX_JOIN_OPTIONS_SIZE:
+        raise ValueError("Too many saved players to offer during join.")
+    return bytes((JOIN_OPTIONS_TYPE,)) + len(payload).to_bytes(4, "big") + payload
 
 
-def decode_skill_check_request(message: bytes) -> int | None:
+def decode_join_options(message: bytes) -> tuple[tuple[UUID, str], ...] | None:
     if (
-        len(message) != 2
-        or message[0] != SKILL_CHECK_REQUEST_TYPE
-        or message[1] >= len(CHARACTER_SHEET_FIELDS)
+        len(message) < 5
+        or message[0] != JOIN_OPTIONS_TYPE
+        or int.from_bytes(message[1:5], "big") > MAX_JOIN_OPTIONS_SIZE
+        or len(message) != 5 + int.from_bytes(message[1:5], "big")
     ):
         return None
-    return message[1]
+    try:
+        raw_players = json.loads(message[5:].decode("utf-8"))
+        if not isinstance(raw_players, list):
+            return None
+        players = []
+        for player in raw_players:
+            if not isinstance(player, dict) or not isinstance(player.get("username"), str):
+                return None
+            players.append((UUID(player["uuid"]), player["username"]))
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, ValueError, TypeError):
+        return None
+    return tuple(players)
+
+
+def encode_join_choice(
+    player_id: UUID | None, username: str | None = None
+) -> bytes:
+    if player_id is None:
+        if not isinstance(username, str) or not username.strip():
+            raise ValueError("A username is required for a new character.")
+        username_bytes = username.strip().encode("utf-8")
+        if len(username_bytes) > 64:
+            raise ValueError("Username must be 64 bytes or fewer.")
+        return (
+            bytes((JOIN_CHOICE_TYPE, 0, len(username_bytes)))
+            + username_bytes
+        )
+    if not isinstance(player_id, UUID):
+        raise ValueError("Saved player choice must be a UUID or None.")
+    return bytes((JOIN_CHOICE_TYPE, 1)) + player_id.bytes
+
+
+def decode_join_choice(message: bytes) -> tuple[UUID | None, str | None] | None:
+    if not message or message[0] != JOIN_CHOICE_TYPE or len(message) < 2:
+        return None
+    if message[1] == 1 and len(message) == 18:
+        return UUID(bytes=message[2:]), None
+    if message[1] == 0 and len(message) >= 3:
+        username_size = message[2]
+        if 1 <= username_size <= 64 and len(message) == 3 + username_size:
+            username = message[3:].decode("utf-8", errors="replace").strip()
+            if username and len(username.encode("utf-8")) <= 64:
+                return None, username
+    return None
 
 
 def encode_level_image(image_data: bytes) -> bytes:
@@ -208,11 +263,38 @@ def extract_complete_messages(pending: bytearray) -> tuple[bytes, ...]:
                 break
             messages.append(bytes(pending[:frame_size]))
             del pending[:frame_size]
-        elif pending[0] == SKILL_CHECK_REQUEST_TYPE:
+        elif pending[0] == JOIN_OPTIONS_TYPE:
+            if len(pending) < 5:
+                break
+            payload_size = int.from_bytes(pending[1:5], "big")
+            if payload_size > MAX_JOIN_OPTIONS_SIZE:
+                del pending[0]
+                continue
+            frame_size = 5 + payload_size
+            if len(pending) < frame_size:
+                break
+            messages.append(bytes(pending[:frame_size]))
+            del pending[:frame_size]
+        elif pending[0] == JOIN_CHOICE_TYPE:
             if len(pending) < 2:
                 break
-            messages.append(bytes(pending[:2]))
-            del pending[:2]
+            if pending[1] == 0:
+                if len(pending) < 3:
+                    break
+                username_size = pending[2]
+                if not 1 <= username_size <= 64:
+                    del pending[0]
+                    continue
+                frame_size = 3 + username_size
+            elif pending[1] == 1:
+                frame_size = 18
+            else:
+                del pending[0]
+                continue
+            if len(pending) < frame_size:
+                break
+            messages.append(bytes(pending[:frame_size]))
+            del pending[:frame_size]
         else:
             del pending[0]
     return tuple(messages)
@@ -278,6 +360,23 @@ class NetworkInterface(ABC):
     def accept_pending_connection(self) -> tuple[UUID, str, str] | None:
         return None
 
+    @property
+    def client_connections(self) -> dict[UUID, object]:
+        return {}
+
+    @property
+    def has_pending_join(self) -> bool:
+        return False
+
+    @property
+    def available_saved_players(self) -> tuple[tuple[UUID, str], ...]:
+        return ()
+
+    def send_join_choice(
+        self, player_id: UUID | None, username: str | None = None
+    ) -> bool:
+        return False
+
     def reject_pending_connection(self) -> tuple[UUID, str, str] | None:
         return None
 
@@ -287,11 +386,19 @@ class NetworkInterface(ABC):
     def roll_dice(self, username: str, notation: str) -> bool:
         return False
 
-    def execute_skill_check(self, client_id: UUID, field_index: int) -> bool:
+    def set_level_image(
+        self, image_data: bytes, filename: str | None = None
+    ) -> bool:
         return False
 
-    def set_level_image(self, image_data: bytes) -> bool:
-        return False
+    def save_game(self, folder: str) -> str | None:
+        return None
+
+    def read_saved_game(self, folder: str) -> dict | None:
+        return None
+
+    def load_saved_game(self, data: dict) -> bytes | None:
+        return None
 
     def ban_ip(self, ip_address: str) -> tuple[tuple[str, str], ...] | None:
         return None

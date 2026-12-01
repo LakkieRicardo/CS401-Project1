@@ -19,7 +19,6 @@ from .networking import (
     decode_level_image,
     encode_chat_message,
     encode_character_sheet_update_request,
-    encode_skill_check_request,
 )
 from queue import Empty, SimpleQueue
 from collections.abc import Callable
@@ -62,9 +61,34 @@ class GameState():
             self.ui_state = ServerStateUI(pygame_ui_manager, self)
         elif exec_mode == "connect":
             self.ui_state = ClientStateUI(pygame_ui_manager, self)
-            self.ui_state.show_user_message("Enter your username in chat to connect.")
         if network_interface is not None:
             self.set_network_interface(network_interface)
+            if exec_mode == "connect":
+                Thread(
+                    target=network_interface.listen_for_messages,
+                    daemon=True,
+                ).start()
+                self.ui_state.show_join_options(
+                    network_interface.available_saved_players
+                )
+        elif exec_mode == "connect":
+            self._start_client_session()
+
+    def _start_client_session(self) -> None:
+        if self._client_connection_factory is None:
+            self.ui_state.show_join_error("Client connection is not configured.")
+            return
+        try:
+            network_interface = self._client_connection_factory("")
+            self.set_network_interface(network_interface)
+        except OSError as error:
+            self.ui_state.show_join_error(f"Connection failed: {error}")
+            return
+        Thread(
+            target=network_interface.listen_for_messages,
+            daemon=True,
+        ).start()
+        self.ui_state.show_join_options(network_interface.available_saved_players)
 
     def set_network_interface(self, network_interface: NetworkInterface) -> None:
         self.network_interface = network_interface
@@ -236,21 +260,6 @@ class GameState():
             self.ui_state.update_character_sheet(self.character_sheet)
         return True
 
-    def request_skill_check(self, field_index: int) -> bool:
-        if self.exec_mode != "connect" or self.network_interface is None:
-            self.ui_state.show_user_message("Connect to the server before making a skill check.")
-            return False
-        try:
-            request = encode_skill_check_request(field_index)
-            self.network_interface.send_message(request)
-        except ValueError:
-            self.ui_state.show_user_message("Invalid skill check.")
-            return False
-        except OSError as error:
-            self.ui_state.show_user_message(f"Could not send skill check: {error}")
-            return False
-        return True
-
     def _set_level_image(self, image: pygame.Surface) -> None:
         self.level_image = image
         self._scaled_level_background = None
@@ -336,11 +345,158 @@ class GameState():
             self.ui_state.show_user_message("Could not load the selected image.")
             return
 
-        if not self.network_interface.set_level_image(image_data):
+        if not self.network_interface.set_level_image(image_data, path.name):
             self.ui_state.show_user_message("Could not send the selected level image.")
             return
         self._set_level_image(image)
         self.ui_state.show_user_message(f"Loaded level background: {path.name}")
+
+    def _select_game_folder(self, title: str) -> str | None:
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+        except ImportError:
+            self.ui_state.show_user_message("The folder picker is unavailable.")
+            return None
+
+        root = None
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            return filedialog.askdirectory(
+                parent=root,
+                title=title,
+                mustexist=True,
+            ) or None
+        except tk.TclError:
+            self.ui_state.show_user_message("Could not open the folder picker.")
+            return None
+        finally:
+            if root is not None:
+                try:
+                    root.destroy()
+                except tk.TclError:
+                    pass
+
+    def _save_game(self) -> None:
+        if self.exec_mode != "server" or self.network_interface is None:
+            self.ui_state.show_user_message("Only the server can use /save.")
+            return
+        folder = self._select_game_folder("Select folder for game save")
+        if folder is None:
+            return
+        try:
+            saved_at = self.network_interface.save_game(folder)
+        except (OSError, ValueError) as error:
+            self.ui_state.show_user_message(f"Could not save game: {error}")
+            return
+        if saved_at is not None:
+            self.ui_state.show_user_message(
+                f"Game saved to {folder} at {saved_at}."
+            )
+
+    def _confirm_game_load(self, saved_game: dict) -> bool:
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+        except ImportError:
+            self.ui_state.show_user_message("The load confirmation dialog is unavailable.")
+            return False
+
+        players = saved_game["players"]
+        player_names = "\n".join(f"- {player.username}" for player in players)
+        if not player_names:
+            player_names = "- No saved players"
+        message = (
+            f"Saved: {saved_game['saved_at']}\n"
+            f"Players ({len(players)}):\n{player_names}\n\n"
+            "Load this game?"
+        )
+        root = None
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            return messagebox.askyesno(
+                "Confirm game load", message, parent=root
+            )
+        except tk.TclError:
+            self.ui_state.show_user_message("Could not open the load confirmation dialog.")
+            return False
+        finally:
+            if root is not None:
+                try:
+                    root.destroy()
+                except tk.TclError:
+                    pass
+
+    def _load_game(self) -> None:
+        if self.exec_mode != "server" or self.network_interface is None:
+            self.ui_state.show_user_message("Only the server can use /load.")
+            return
+        if (
+            self.network_interface.client_connections
+            or self.network_interface.has_pending_join
+        ):
+            self.ui_state.show_user_message(
+                "Disconnect all pending and accepted players before loading a game."
+            )
+            return
+        folder = self._select_game_folder("Select folder containing game save")
+        if folder is None:
+            return
+        try:
+            saved_game = self.network_interface.read_saved_game(folder)
+            if saved_game is None:
+                self.ui_state.show_user_message("This server cannot load saved games.")
+                return
+        except (OSError, ValueError) as error:
+            self.ui_state.show_user_message(f"Could not read game save: {error}")
+            return
+        if not self._confirm_game_load(saved_game):
+            return
+
+        image_data = saved_game["level_image_data"]
+        image = None
+        if image_data is not None:
+            try:
+                image = pygame.image.load(
+                    BytesIO(image_data), saved_game["level_image_filename"]
+                ).convert_alpha()
+            except (OSError, pygame.error):
+                self.ui_state.show_user_message(
+                    "The saved level image is invalid; game was not loaded."
+                )
+                return
+        try:
+            self.network_interface.load_saved_game(saved_game)
+        except (OSError, ValueError) as error:
+            self.ui_state.show_user_message(f"Could not load game: {error}")
+            return
+        if image is None:
+            self.level_image = None
+            self._scaled_level_background = None
+            self._scaled_background_size = None
+        else:
+            self._set_level_image(image)
+        self.ui_state.show_user_message(
+            f"Loaded game saved at {saved_game['saved_at']} with {len(saved_game['players'])} players."
+        )
+
+    def submit_join_choice(
+        self, player_id: UUID | None, username: str | None = None
+    ) -> bool:
+        if self.network_interface is None:
+            self.ui_state.show_join_error("The server connection is unavailable.")
+            return False
+        try:
+            if not self.network_interface.send_join_choice(player_id, username):
+                self.ui_state.show_join_error("Could not submit the join request.")
+                return False
+        except (OSError, ValueError) as error:
+            self.ui_state.show_join_error(f"Could not submit the join request: {error}")
+            return False
+        self.ui_state.show_join_request_sent()
+        return True
 
     def process_command(self, command: str) -> None:
         command_parts = command.split(maxsplit=1)
@@ -383,6 +539,20 @@ class GameState():
                 self.ui_state.show_user_message("Usage: /level")
             else:
                 self._select_level_image()
+            return
+
+        if command_name == "/save":
+            if argument:
+                self.ui_state.show_user_message("Usage: /save")
+            else:
+                self._save_game()
+            return
+
+        if command_name == "/load":
+            if argument:
+                self.ui_state.show_user_message("Usage: /load")
+            else:
+                self._load_game()
             return
 
         if self.exec_mode != "server" or self.network_interface is None:
@@ -458,23 +628,6 @@ class GameState():
 
     def client_send_message(self, message: str):
         if self.network_interface is None:
-            if self._client_connection_factory is None:
-                self.ui_state.show_user_message("Client connection is not configured.")
-                return
-            username = message.strip()
-            if not username:
-                self.ui_state.show_user_message("Username cannot be empty.")
-                return
-            try:
-                network_interface = self._client_connection_factory(username)
-                self.set_network_interface(network_interface)
-            except OSError as error:
-                self.ui_state.show_user_message(f"Connection failed: {error}")
-                return
-            Thread(
-                target=network_interface.listen_for_messages,
-                daemon=True,
-            ).start()
-            self.ui_state.show_user_message(f"Connecting to {self.network_interface.get_connection_addr()} as {username}...")
+            self._start_client_session()
             return
         self.network_interface.send_message(encode_chat_message(message))
