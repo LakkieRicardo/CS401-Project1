@@ -120,6 +120,9 @@ class NetworkInterface(ABC):
     def kick_client(self, username: str) -> tuple[str, str] | None:
         return None
 
+    def roll_dice(self, username: str, notation: str) -> bool:
+        return False
+
     def ban_ip(self, ip_address: str) -> tuple[tuple[str, str], ...] | None:
         return None
 

@@ -3,6 +3,8 @@ import socket
 import select
 import threading
 import ipaddress
+import random
+import re
 from collections import deque
 from dataclasses import dataclass, field
 from queue import Queue
@@ -58,9 +60,21 @@ class _MessageHandler(socketserver.BaseRequestHandler):
                     return
                 chat_message = decode_chat_message(frame)
                 if chat_message is not None:
-                    host._incoming_messages.put(
-                        encode_chat_message(f"{client.username}: {chat_message}")
-                    )
+                    try:
+                        command_parts = chat_message.split(maxsplit=1)
+                        if command_parts[0] in ("/roll", "/r"):
+                            notation = command_parts[1] if len(command_parts) > 1 else ""
+                            host.roll_dice(client.username, notation)
+                        else:
+                            host._incoming_messages.put(
+                                encode_chat_message(f"{client.username}: {chat_message}")
+                            )
+                    except Exception:
+                        host._incoming_messages.put(
+                            encode_chat_message(
+                                f"{client.username}: Unable to process that command."
+                            )
+                        )
 
             while data := self.request.recv(1024):
                 pending.extend(data)
@@ -272,6 +286,73 @@ class ServerHost(NetworkInterface):
         if len(matches) != 1:
             return None
         return self._disconnect_client(matches[0])
+
+    def roll_dice(self, username: str, notation: str) -> bool:
+        invalid_result = (
+            f"{username}: Invalid roll. Use /roll 2d20+1d6+12 "
+            "(max 20 total dice, 20 sides per die, and 1000000 total modifier)."
+        )
+        expression = re.sub(r"\s+", "", notation)
+        terms = re.findall(r"([+-]?)([^+-]+)", expression)
+        parsed_terms: list[tuple[int, tuple[int, int] | int]] = []
+        total_dice = 0
+        total_modifier = 0
+        valid = (
+            len(notation) <= 128
+            and bool(terms)
+            and "".join(sign + term for sign, term in terms) == expression
+        )
+
+        if valid:
+            for index, (operator, term) in enumerate(terms):
+                sign = -1 if operator == "-" else 1
+                match = re.fullmatch(r"([1-9]\d*)[dD]([1-9]\d*)", term)
+                if match is not None:
+                    dice_count, sides = (int(value) for value in match.groups())
+                    total_dice += dice_count
+                    if total_dice > 20 or sides > 20:
+                        valid = False
+                        break
+                    parsed_terms.append((sign, (dice_count, sides)))
+                elif re.fullmatch(r"\d+", term):
+                    modifier = int(term)
+                    total_modifier += modifier
+                    if total_modifier > 1_000_000:
+                        valid = False
+                        break
+                    parsed_terms.append((sign, modifier))
+                else:
+                    valid = False
+                    break
+
+        if not valid or total_dice == 0:
+            result = invalid_result
+        else:
+            result_terms = []
+            total = 0
+            for index, (sign, term) in enumerate(parsed_terms):
+                if isinstance(term, tuple):
+                    dice_count, sides = term
+                    rolls = [random.randint(1, sides) for _ in range(dice_count)]
+                    total += sign * sum(rolls)
+                    rendered_term = f"[{', '.join(map(str, rolls))}]"
+                else:
+                    total += sign * term
+                    rendered_term = str(term)
+                if index == 0:
+                    result_terms.append(
+                        f"{'-' if sign < 0 else ''}{rendered_term}"
+                    )
+                else:
+                    result_terms.append(
+                        f"{' - ' if sign < 0 else ' + '}{rendered_term}"
+                    )
+            result = (
+                f"{username} rolled {notation}: "
+                f"{''.join(result_terms)} = {total}"
+            )
+        self._incoming_messages.put(encode_chat_message(result))
+        return True
 
     def ban_ip(self, ip_address: str) -> tuple[tuple[str, str], ...]:
         normalized_ip = self._normalize_ip_address(ip_address)

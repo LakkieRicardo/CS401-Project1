@@ -140,6 +140,35 @@ class GameState():
         command_name = command_parts[0]
         argument = command_parts[1].strip() if len(command_parts) > 1 else ""
 
+        if command_name in ("/roll", "/r"):
+            if self.exec_mode == "connect":
+                if self.network_interface is None:
+                    self.ui_state.show_user_message("Connect to the server before rolling.")
+                else:
+                    self.client_send_message(command)
+            elif self.network_interface is not None:
+                self.network_interface.roll_dice("Server", argument)
+            return
+
+        if command_name == "/status":
+            if self.exec_mode != "server" or self.network_interface is None:
+                self.ui_state.show_user_message(
+                    "Only the server can use /status."
+                )
+            elif argument:
+                self.ui_state.show_user_message("Usage: /status")
+            else:
+                address = getattr(self.network_interface, "address", None)
+                if address is None:
+                    self.ui_state.show_user_message(
+                        "The server port is unavailable."
+                    )
+                else:
+                    self.ui_state.show_user_message(
+                        f"Server is running on port {address[1]}."
+                    )
+            return
+
         if self.exec_mode != "server" or self.network_interface is None:
             self.ui_state.show_user_message(
                 "Only the server can manage client connections."
