@@ -8,10 +8,27 @@ MessageCallback = Callable[[bytes], None]
 ConnectionRequestCallback = Callable[[UUID, str, str], None]
 ConnectionCancelledCallback = Callable[[UUID, str, str], None]
 DisconnectCallback = Callable[[OSError | None], None]
+CharacterSheetChangeCallback = Callable[[str, str, str, int], None]
 CHAT_MESSAGE_TYPE = 0
 HEALTH_UPDATE_TYPE = 1
 LEVEL_IMAGE_TYPE = 2
+CHARACTER_SHEET_TYPE = 3
+CHARACTER_SHEET_UPDATE_REQUEST_TYPE = 4
+SKILL_CHECK_REQUEST_TYPE = 5
 MAX_LEVEL_IMAGE_SIZE = 16 * 1024 * 1024
+CHARACTER_SHEET_FIELDS = (
+    "constitution",
+    "strength",
+    "dexterity",
+    "intelligence",
+    "wisdom",
+    "charisma",
+)
+CHARACTER_HP_FIELD_INDEX = len(CHARACTER_SHEET_FIELDS)
+SERVER_MAX_HP_FIELD_INDEX = CHARACTER_HP_FIELD_INDEX + 1
+CHARACTER_VALUE_MIN = 1
+CHARACTER_VALUE_MAX = 20
+MAX_CHARACTER_VALUE_TEXT_LENGTH = 64
 
 
 def encode_chat_message(message: str) -> bytes:
@@ -49,6 +66,80 @@ def decode_health_update(message: bytes) -> tuple[int, int] | None:
     if max_health <= 0 or current_health < 0 or current_health > max_health:
         return None
     return current_health, max_health
+
+
+def encode_character_sheet(values: tuple[int, int, int, int, int, int]) -> bytes:
+    if (
+        not isinstance(values, tuple)
+        or len(values) != len(CHARACTER_SHEET_FIELDS)
+        or any(
+            type(value) is not int
+            or not CHARACTER_VALUE_MIN <= value <= CHARACTER_VALUE_MAX
+            for value in values
+        )
+    ):
+        raise ValueError("Character sheet values must be six integers from 1 to 20.")
+    return bytes((CHARACTER_SHEET_TYPE,)) + b"".join(
+        value.to_bytes(1, "big") for value in values
+    )
+
+
+def decode_character_sheet(
+    message: bytes,
+) -> tuple[int, int, int, int, int, int] | None:
+    expected_length = 1 + len(CHARACTER_SHEET_FIELDS)
+    if len(message) != expected_length or message[0] != CHARACTER_SHEET_TYPE:
+        return None
+    values = tuple(message[1:])
+    if any(not CHARACTER_VALUE_MIN <= value <= CHARACTER_VALUE_MAX for value in values):
+        return None
+    return values
+
+
+def encode_character_sheet_update_request(field_index: int, value_text: str) -> bytes:
+    if (
+        type(field_index) is not int
+        or not 0 <= field_index <= CHARACTER_HP_FIELD_INDEX
+        or not isinstance(value_text, str)
+    ):
+        raise ValueError("Character sheet update request is invalid.")
+    value_bytes = value_text.encode("utf-8")
+    if len(value_bytes) > MAX_CHARACTER_VALUE_TEXT_LENGTH:
+        raise ValueError("Character sheet value text is too long.")
+    return (
+        bytes((CHARACTER_SHEET_UPDATE_REQUEST_TYPE, field_index, len(value_bytes)))
+        + value_bytes
+    )
+
+
+def decode_character_sheet_update_request(
+    message: bytes,
+) -> tuple[int, str] | None:
+    if (
+        len(message) < 3
+        or message[0] != CHARACTER_SHEET_UPDATE_REQUEST_TYPE
+        or message[1] > CHARACTER_HP_FIELD_INDEX
+        or message[2] > MAX_CHARACTER_VALUE_TEXT_LENGTH
+        or len(message) != 3 + message[2]
+    ):
+        return None
+    return message[1], message[3:].decode("utf-8", errors="replace")
+
+
+def encode_skill_check_request(field_index: int) -> bytes:
+    if type(field_index) is not int or not 0 <= field_index < len(CHARACTER_SHEET_FIELDS):
+        raise ValueError("Skill check field index is invalid.")
+    return bytes((SKILL_CHECK_REQUEST_TYPE, field_index))
+
+
+def decode_skill_check_request(message: bytes) -> int | None:
+    if (
+        len(message) != 2
+        or message[0] != SKILL_CHECK_REQUEST_TYPE
+        or message[1] >= len(CHARACTER_SHEET_FIELDS)
+    ):
+        return None
+    return message[1]
 
 
 def encode_level_image(image_data: bytes) -> bytes:
@@ -100,6 +191,28 @@ def extract_complete_messages(pending: bytearray) -> tuple[bytes, ...]:
                 break
             messages.append(bytes(pending[:frame_size]))
             del pending[:frame_size]
+        elif pending[0] == CHARACTER_SHEET_TYPE:
+            frame_size = 1 + len(CHARACTER_SHEET_FIELDS)
+            if len(pending) < frame_size:
+                break
+            messages.append(bytes(pending[:frame_size]))
+            del pending[:frame_size]
+        elif pending[0] == CHARACTER_SHEET_UPDATE_REQUEST_TYPE:
+            if len(pending) < 3:
+                break
+            frame_size = 3 + pending[2]
+            if pending[2] > MAX_CHARACTER_VALUE_TEXT_LENGTH:
+                del pending[0]
+                continue
+            if len(pending) < frame_size:
+                break
+            messages.append(bytes(pending[:frame_size]))
+            del pending[:frame_size]
+        elif pending[0] == SKILL_CHECK_REQUEST_TYPE:
+            if len(pending) < 2:
+                break
+            messages.append(bytes(pending[:2]))
+            del pending[:2]
         else:
             del pending[0]
     return tuple(messages)
@@ -111,6 +224,7 @@ class NetworkInterface(ABC):
         self._connection_request_callback: ConnectionRequestCallback | None = None
         self._connection_cancelled_callback: ConnectionCancelledCallback | None = None
         self._disconnect_callback: DisconnectCallback | None = None
+        self._character_sheet_change_callback: CharacterSheetChangeCallback | None = None
 
     def set_message_callback(self, callback: MessageCallback) -> None:
         self._message_callback = callback
@@ -148,6 +262,19 @@ class NetworkInterface(ABC):
         if self._disconnect_callback is not None:
             self._disconnect_callback(error)
 
+    def set_character_sheet_change_callback(
+        self, callback: CharacterSheetChangeCallback
+    ) -> None:
+        self._character_sheet_change_callback = callback
+
+    def _dispatch_character_sheet_change(
+        self, actor_name: str, target_username: str, field_name: str, value: int
+    ) -> None:
+        if self._character_sheet_change_callback is not None:
+            self._character_sheet_change_callback(
+                actor_name, target_username, field_name, value
+            )
+
     def accept_pending_connection(self) -> tuple[UUID, str, str] | None:
         return None
 
@@ -158,6 +285,9 @@ class NetworkInterface(ABC):
         return None
 
     def roll_dice(self, username: str, notation: str) -> bool:
+        return False
+
+    def execute_skill_check(self, client_id: UUID, field_index: int) -> bool:
         return False
 
     def set_level_image(self, image_data: bytes) -> bool:

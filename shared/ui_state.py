@@ -6,6 +6,11 @@ import pygame, pygame_gui
 if TYPE_CHECKING:
     from shared.game_state import GameState
 
+class UIHealthBar(pygame_gui.elements.UIProgressBar):
+
+    def status_text(self) -> str:
+        return ""
+
 class StateUI():
 
     def __init__(self, manager: pygame_gui.UIManager, game_state: "GameState"):

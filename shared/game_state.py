@@ -6,14 +6,20 @@ from client.client_ui import ClientStateUI
 import pygame
 from .networking import (
     CHAT_MESSAGE_TYPE,
+    CHARACTER_HP_FIELD_INDEX,
+    CHARACTER_SHEET_FIELDS,
+    CHARACTER_SHEET_TYPE,
     HEALTH_UPDATE_TYPE,
     LEVEL_IMAGE_TYPE,
     MAX_LEVEL_IMAGE_SIZE,
     NetworkInterface,
     decode_chat_message,
+    decode_character_sheet,
     decode_health_update,
     decode_level_image,
     encode_chat_message,
+    encode_character_sheet_update_request,
+    encode_skill_check_request,
 )
 from queue import Empty, SimpleQueue
 from collections.abc import Callable
@@ -35,12 +41,19 @@ class GameState():
         self.message_history: list[str] = []
         self._incoming_network_messages: SimpleQueue[bytes] = SimpleQueue()
         self._incoming_level_images: SimpleQueue[bytes] = SimpleQueue()
+        self._incoming_character_sheets: SimpleQueue[
+            tuple[int, int, int, int, int, int]
+        ] = SimpleQueue()
+        self._incoming_character_sheet_changes: SimpleQueue[
+            tuple[str, str, str, int]
+        ] = SimpleQueue()
         self._incoming_health_updates: SimpleQueue[tuple[int, int]] = SimpleQueue()
         self._incoming_disconnects: SimpleQueue[OSError | None] = SimpleQueue()
         self._incoming_connection_requests: SimpleQueue[tuple[UUID, str, str]] = SimpleQueue()
         self._incoming_connection_cancellations: SimpleQueue[tuple[UUID, str, str]] = SimpleQueue()
         self.current_health: int | None = None
         self.max_health: int | None = None
+        self.character_sheet: tuple[int, int, int, int, int, int] | None = None
         self.level_image: pygame.Surface | None = None
         self._scaled_level_background: pygame.Surface | None = None
         self._scaled_background_size: tuple[int, int] | None = None
@@ -65,6 +78,9 @@ class GameState():
         self.network_interface.set_disconnect_callback(
             self.handle_network_disconnected
         )
+        self.network_interface.set_character_sheet_change_callback(
+            self.handle_character_sheet_change
+        )
 
     def handle_connection_request(
         self, client_id: UUID, client_ip: str, username: str
@@ -85,6 +101,12 @@ class GameState():
                 if image_data is not None:
                     self._incoming_level_images.put(image_data)
             return
+        if message[0] == CHARACTER_SHEET_TYPE:
+            if self.exec_mode == "connect":
+                character_sheet = decode_character_sheet(message)
+                if character_sheet is not None:
+                    self._incoming_character_sheets.put(character_sheet)
+            return
         if message[0] == HEALTH_UPDATE_TYPE:
             if self.exec_mode == "connect":
                 health_update = decode_health_update(message)
@@ -100,6 +122,13 @@ class GameState():
     def handle_network_disconnected(self, error: OSError | None) -> None:
         if self.exec_mode == "connect":
             self._incoming_disconnects.put(error)
+
+    def handle_character_sheet_change(
+        self, actor_name: str, target_username: str, field_name: str, value: int
+    ) -> None:
+        self._incoming_character_sheet_changes.put(
+            (actor_name, target_username, field_name, value)
+        )
 
     def process_network_messages(self) -> None:
         history_changed = False
@@ -119,6 +148,17 @@ class GameState():
                 break
             self.message_history.append(
                 f"User {username} from {client_ip} canceled their request to join."
+            )
+            history_changed = True
+        while True:
+            try:
+                actor_name, target_username, field_name, value = (
+                    self._incoming_character_sheet_changes.get_nowait()
+                )
+            except Empty:
+                break
+            self.message_history.append(
+                f"{actor_name} changed {target_username}'s {field_name} value to {value}."
             )
             history_changed = True
         while True:
@@ -143,6 +183,13 @@ class GameState():
                 self._set_level_image(image)
         while True:
             try:
+                character_sheet = self._incoming_character_sheets.get_nowait()
+            except Empty:
+                break
+            self.character_sheet = character_sheet
+            self.ui_state.update_character_sheet(character_sheet)
+        while True:
+            try:
                 current_health, max_health = self._incoming_health_updates.get_nowait()
             except Empty:
                 break
@@ -162,6 +209,47 @@ class GameState():
             self.ui_state.show_message_history(self.message_history)
         if self.exec_mode == "server":
             self.ui_state.refresh_player_list()
+
+    def request_character_value_change(
+        self, field_index: int, value_text: str
+    ) -> bool:
+        if self.exec_mode != "connect" or self.network_interface is None:
+            self.ui_state.show_user_message("Connect to the server before editing values.")
+            return False
+        try:
+            request = encode_character_sheet_update_request(field_index, value_text)
+            self.network_interface.send_message(request)
+        except ValueError:
+            self.ui_state.show_user_message("Character value input is too long.")
+            if field_index == CHARACTER_HP_FIELD_INDEX:
+                if self.current_health is not None and self.max_health is not None:
+                    self.ui_state.update_own_health(
+                        self.current_health, self.max_health
+                    )
+            elif self.character_sheet is not None:
+                self.ui_state.update_character_sheet(self.character_sheet)
+            return False
+        except OSError as error:
+            self.ui_state.show_user_message(f"Could not send character sheet change: {error}")
+            return False
+        if self.character_sheet is not None:
+            self.ui_state.update_character_sheet(self.character_sheet)
+        return True
+
+    def request_skill_check(self, field_index: int) -> bool:
+        if self.exec_mode != "connect" or self.network_interface is None:
+            self.ui_state.show_user_message("Connect to the server before making a skill check.")
+            return False
+        try:
+            request = encode_skill_check_request(field_index)
+            self.network_interface.send_message(request)
+        except ValueError:
+            self.ui_state.show_user_message("Invalid skill check.")
+            return False
+        except OSError as error:
+            self.ui_state.show_user_message(f"Could not send skill check: {error}")
+            return False
+        return True
 
     def _set_level_image(self, image: pygame.Surface) -> None:
         self.level_image = image

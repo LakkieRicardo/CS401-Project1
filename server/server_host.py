@@ -14,9 +14,19 @@ from uuid import UUID, uuid4
 
 from shared.networking import (
     CHAT_MESSAGE_TYPE,
+    CHARACTER_SHEET_FIELDS,
+    CHARACTER_HP_FIELD_INDEX,
+    CHARACTER_SHEET_UPDATE_REQUEST_TYPE,
+    SERVER_MAX_HP_FIELD_INDEX,
+    SKILL_CHECK_REQUEST_TYPE,
+    CHARACTER_VALUE_MAX,
+    CHARACTER_VALUE_MIN,
     NetworkInterface,
     decode_chat_message,
+    decode_character_sheet_update_request,
+    decode_skill_check_request,
     encode_chat_message,
+    encode_character_sheet,
     encode_health_update,
     encode_level_image,
     extract_complete_messages,
@@ -31,6 +41,7 @@ class ClientConnection:
     username: str
     max_health: int = 20
     current_health: int = 20
+    character_sheet: tuple[int, int, int, int, int, int] | None = None
     decision: threading.Event = field(default_factory=threading.Event)
     connection_state: Literal["pending", "accepted"] = "pending"
     send_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -57,7 +68,19 @@ class _MessageHandler(socketserver.BaseRequestHandler):
             pending = bytearray()
 
             def enqueue_chat_message(frame: bytes) -> None:
-                if not frame or frame[0] != CHAT_MESSAGE_TYPE:
+                if not frame:
+                    return
+                if frame[0] == SKILL_CHECK_REQUEST_TYPE:
+                    field_index = decode_skill_check_request(frame)
+                    if field_index is not None:
+                        host.execute_skill_check(client.client_id, field_index)
+                    return
+                if frame[0] == CHARACTER_SHEET_UPDATE_REQUEST_TYPE:
+                    update = decode_character_sheet_update_request(frame)
+                    if update is not None:
+                        host.update_character_sheet_value(client, *update)
+                    return
+                if frame[0] != CHAT_MESSAGE_TYPE:
                     return
                 chat_message = decode_chat_message(frame)
                 if chat_message is not None:
@@ -210,6 +233,16 @@ class ServerHost(NetworkInterface):
                 if client is None or client.connection_state != "pending":
                     continue
                 client.connection_state = "accepted"
+                client.character_sheet = tuple(
+                    min(
+                        CHARACTER_VALUE_MAX,
+                        max(
+                            CHARACTER_VALUE_MIN,
+                            round(random.gauss(10, 4)),
+                        ),
+                    )
+                    for _ in CHARACTER_SHEET_FIELDS
+                )
                 client.decision.set()
                 accepted_client = client
                 break
@@ -222,6 +255,9 @@ class ServerHost(NetworkInterface):
                         accepted_client.current_health,
                         accepted_client.max_health,
                     )
+                )
+                accepted_client.connection.sendall(
+                    encode_character_sheet(accepted_client.character_sheet)
                 )
                 if self._level_image_message is not None:
                     accepted_client.connection.sendall(self._level_image_message)
@@ -358,6 +394,31 @@ class ServerHost(NetworkInterface):
         self._incoming_messages.put(encode_chat_message(result))
         return True
 
+    def execute_skill_check(self, client_id: UUID, field_index: int) -> bool:
+        if type(field_index) is not int or not 0 <= field_index < len(CHARACTER_SHEET_FIELDS):
+            return False
+        with self._connections_lock:
+            client = self._client_conns.get(client_id)
+            if (
+                client is None
+                or client.connection_state != "accepted"
+                or client.character_sheet is None
+            ):
+                return False
+            username = client.username
+            field_name = CHARACTER_SHEET_FIELDS[field_index]
+            skill_value = client.character_sheet[field_index]
+
+        modifier = (skill_value - 10) // 2
+        notation = f"1d20{modifier:+d}"
+        self._incoming_messages.put(
+            encode_chat_message(
+                f"{username} did a {field_name.title()} skill check."
+            )
+        )
+        self.roll_dice(username, notation)
+        return True
+
     def ban_ip(self, ip_address: str) -> tuple[tuple[str, str], ...]:
         normalized_ip = self._normalize_ip_address(ip_address)
         with self._connections_lock:
@@ -404,6 +465,171 @@ class ServerHost(NetworkInterface):
             self._remove_connection(client_id)
             return None
         return current_health, resolved_max_health
+
+    def update_character_sheet_value(
+        self,
+        client: ClientConnection,
+        field_index: int,
+        value_text: str,
+        actor_name: str | None = None,
+    ) -> None:
+        if field_index == CHARACTER_HP_FIELD_INDEX:
+            self._update_client_health_value(client, value_text, actor_name)
+            return
+        if field_index == SERVER_MAX_HP_FIELD_INDEX:
+            if actor_name is not None:
+                self._update_client_max_health(client, value_text, actor_name)
+            return
+        field_names = CHARACTER_SHEET_FIELDS
+        if not 0 <= field_index < len(field_names):
+            return
+        with self._connections_lock:
+            if (
+                self._client_conns.get(client.client_id) is not client
+                or client.connection_state != "accepted"
+                or client.character_sheet is None
+            ):
+                return
+            try:
+                if not value_text.isascii() or not value_text.isdecimal():
+                    raise ValueError
+                value = int(value_text)
+            except ValueError:
+                value = None
+            if value is None or not CHARACTER_VALUE_MIN <= value <= CHARACTER_VALUE_MAX:
+                updated_sheet = client.character_sheet
+                rejection = (
+                    f"Values must be whole numbers from {CHARACTER_VALUE_MIN} to {CHARACTER_VALUE_MAX}; "
+                    f"{field_names[field_index]} was restored to {client.character_sheet[field_index]}."
+                )
+            else:
+                values = list(client.character_sheet)
+                values[field_index] = value
+                client.character_sheet = tuple(values)
+                updated_sheet = client.character_sheet
+                rejection = None
+
+        try:
+            with client.send_lock:
+                client.connection.sendall(encode_character_sheet(updated_sheet))
+                if rejection is not None:
+                    client.connection.sendall(encode_chat_message(rejection))
+        except OSError:
+            self._remove_connection(client.client_id)
+            return
+        if rejection is not None:
+            return
+        self._dispatch_character_sheet_change(
+            actor_name or client.username,
+            client.username,
+            field_names[field_index],
+            value,
+        )
+
+    def _update_client_health_value(
+        self,
+        client: ClientConnection,
+        value_text: str,
+        actor_name: str | None = None,
+    ) -> None:
+        with self._connections_lock:
+            if (
+                self._client_conns.get(client.client_id) is not client
+                or client.connection_state != "accepted"
+            ):
+                return
+            current_health = client.current_health
+            max_health = client.max_health
+            try:
+                if not value_text.isascii() or not value_text.isdecimal():
+                    raise ValueError
+                requested_health = int(value_text)
+            except ValueError:
+                requested_health = None
+            valid = (
+                requested_health is not None
+                and 0 <= requested_health <= max_health
+            )
+
+        if not valid:
+            try:
+                with client.send_lock:
+                    client.connection.sendall(
+                        encode_health_update(current_health, max_health)
+                    )
+                    client.connection.sendall(
+                        encode_chat_message(
+                            f"HP must be a whole number from 0 to {max_health}; restored to {current_health}."
+                        )
+                    )
+            except OSError:
+                self._remove_connection(client.client_id)
+            return
+
+        result = self.set_player_health(client.client_id, requested_health, max_health)
+        if result is not None:
+            self._dispatch_character_sheet_change(
+                actor_name or client.username,
+                client.username,
+                "HP",
+                requested_health,
+            )
+
+    def _update_client_max_health(
+        self, client: ClientConnection, value_text: str, actor_name: str
+    ) -> None:
+        with self._connections_lock:
+            if (
+                self._client_conns.get(client.client_id) is not client
+                or client.connection_state != "accepted"
+            ):
+                return
+            current_health = client.current_health
+            max_health = client.max_health
+            try:
+                if not value_text.isascii() or not value_text.isdecimal():
+                    raise ValueError
+                requested_max_health = int(value_text)
+            except ValueError:
+                requested_max_health = None
+            valid = (
+                requested_max_health is not None
+                and 0 < requested_max_health <= 0xFFFFFFFF
+                and current_health <= requested_max_health
+            )
+
+        if not valid:
+            try:
+                with client.send_lock:
+                    client.connection.sendall(
+                        encode_health_update(current_health, max_health)
+                    )
+                    client.connection.sendall(
+                        encode_chat_message(
+                            f"Max HP must be a whole number at least {current_health}; restored to {max_health}."
+                        )
+                    )
+            except OSError:
+                self._remove_connection(client.client_id)
+            return
+
+        result = self.set_player_health(
+            client.client_id, current_health, requested_max_health
+        )
+        if result is not None:
+            self._dispatch_character_sheet_change(
+                actor_name,
+                client.username,
+                "Max HP",
+                requested_max_health,
+            )
+
+    def _send_client_message(self, client: ClientConnection, message: str) -> None:
+        try:
+            with client.send_lock:
+                client.connection.sendall(encode_chat_message(message))
+        except OSError:
+            self._remove_connection(client.client_id)
 
     def send_message(self, message: bytes) -> None:
         with self._connections_lock:
