@@ -133,18 +133,28 @@ class ClientStateUI(StateUI):
             object_id="#health_bar",
         )
         self.character_value_fields = {}
+        self.skill_check_buttons = {}
         for index, field_name in enumerate(CHARACTER_SHEET_FIELDS):
             row_y = 72 + index * 44
             field_label = pygame_gui.elements.UILabel(
-                relative_rect=pygame.Rect(12, row_y, 108, 36),
+                relative_rect=pygame.Rect(12, row_y, 92, 36),
                 text=f"{field_name}:",
                 manager=manager,
                 container=self.character_sheet_container,
             )
             field_label.text_horiz_alignment = "left"
             field_label.rebuild()
+            button = pygame_gui.elements.UIButton(
+                relative_rect=pygame.Rect(106, row_y + 3, 28, 30),
+                text="X",
+                manager=manager,
+                container=self.character_sheet_container,
+                object_id="#skill_check_button",
+            )
+            button.tool_tip_text = f"{field_name.title()} skill check"
+            self.skill_check_buttons[field_name] = button
             self.character_value_fields[field_name] = pygame_gui.elements.UITextEntryLine(
-                relative_rect=pygame.Rect(124, row_y, 168, 36),
+                relative_rect=pygame.Rect(140, row_y, 152, 36),
                 initial_text="--",
                 manager=manager,
                 container=self.character_sheet_container,
@@ -234,6 +244,11 @@ class ClientStateUI(StateUI):
         return self.game_state.submit_join_choice(None, username)
 
     def process_events(self, event) -> bool:
+        if event.type == pygame_gui.UI_BUTTON_PRESSED:
+            for field_index, button in enumerate(self.skill_check_buttons.values()):
+                if event.ui_element == button:
+                    self.game_state.request_skill_check(field_index)
+                    return True
         if event.type == pygame_gui.UI_BUTTON_PRESSED:
             if event.ui_element == self.create_new_character_button:
                 self._show_new_character_form()

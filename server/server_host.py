@@ -26,11 +26,13 @@ from shared.networking import (
     JOIN_CHOICE_TYPE,
     JOIN_OPTIONS_TYPE,
     MAX_LEVEL_IMAGE_SIZE,
+    SKILL_CHECK_REQUEST_TYPE,
     NetworkInterface,
     decode_chat_message,
     decode_character_sheet_update_request,
     decode_join_choice,
     decode_level_image,
+    decode_skill_check_request,
     encode_chat_message,
     encode_character_sheet,
     encode_health_update,
@@ -95,6 +97,11 @@ class _MessageHandler(socketserver.BaseRequestHandler):
 
             def enqueue_chat_message(frame: bytes) -> None:
                 if not frame:
+                    return
+                if frame[0] == SKILL_CHECK_REQUEST_TYPE:
+                    field_index = decode_skill_check_request(frame)
+                    if field_index is not None:
+                        host.execute_skill_check(client.client_id, field_index)
                     return
                 if frame[0] == CHARACTER_SHEET_UPDATE_REQUEST_TYPE:
                     update = decode_character_sheet_update_request(frame)
@@ -510,6 +517,34 @@ class ServerHost(NetworkInterface):
                 f"{''.join(result_terms)} = {total}"
             )
         self._incoming_messages.put(encode_chat_message(result))
+        return True
+
+    def execute_skill_check(self, client_id: UUID, field_index: int) -> bool:
+        if (
+            type(field_index) is not int
+            or not 0 <= field_index < len(CHARACTER_SHEET_FIELDS)
+        ):
+            return False
+        with self._connections_lock:
+            client = self._client_conns.get(client_id)
+            if (
+                client is None
+                or client.connection_state != "accepted"
+                or client.character_sheet is None
+            ):
+                return False
+            username = client.username
+            field_name = CHARACTER_SHEET_FIELDS[field_index]
+            skill_value = client.character_sheet[field_index]
+
+        modifier = (skill_value - 10) // 2
+        notation = f"1d20{modifier:+d}"
+        self._incoming_messages.put(
+            encode_chat_message(
+                f"{username} did a {field_name.title()} skill check."
+            )
+        )
+        self.roll_dice(username, notation)
         return True
 
     def ban_ip(self, ip_address: str) -> tuple[tuple[str, str], ...]:

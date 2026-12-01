@@ -17,6 +17,7 @@ CHARACTER_SHEET_TYPE = 3
 CHARACTER_SHEET_UPDATE_REQUEST_TYPE = 4
 JOIN_OPTIONS_TYPE = 5
 JOIN_CHOICE_TYPE = 6
+SKILL_CHECK_REQUEST_TYPE = 7
 MAX_LEVEL_IMAGE_SIZE = 16 * 1024 * 1024
 MAX_JOIN_OPTIONS_SIZE = 1024 * 1024
 CHARACTER_SHEET_FIELDS = (
@@ -127,6 +128,22 @@ def decode_character_sheet_update_request(
     ):
         return None
     return message[1], message[3:].decode("utf-8", errors="replace")
+
+
+def encode_skill_check_request(field_index: int) -> bytes:
+    if type(field_index) is not int or not 0 <= field_index < len(CHARACTER_SHEET_FIELDS):
+        raise ValueError("Skill check field index is invalid.")
+    return bytes((SKILL_CHECK_REQUEST_TYPE, field_index))
+
+
+def decode_skill_check_request(message: bytes) -> int | None:
+    if (
+        len(message) != 2
+        or message[0] != SKILL_CHECK_REQUEST_TYPE
+        or message[1] >= len(CHARACTER_SHEET_FIELDS)
+    ):
+        return None
+    return message[1]
 
 
 def encode_join_options(players: tuple[tuple[UUID, str], ...]) -> bytes:
@@ -295,6 +312,11 @@ def extract_complete_messages(pending: bytearray) -> tuple[bytes, ...]:
                 break
             messages.append(bytes(pending[:frame_size]))
             del pending[:frame_size]
+        elif pending[0] == SKILL_CHECK_REQUEST_TYPE:
+            if len(pending) < 2:
+                break
+            messages.append(bytes(pending[:2]))
+            del pending[:2]
         else:
             del pending[0]
     return tuple(messages)
@@ -384,6 +406,9 @@ class NetworkInterface(ABC):
         return None
 
     def roll_dice(self, username: str, notation: str) -> bool:
+        return False
+
+    def execute_skill_check(self, client_id: UUID, field_index: int) -> bool:
         return False
 
     def set_level_image(

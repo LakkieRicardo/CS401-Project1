@@ -19,6 +19,7 @@ from .networking import (
     decode_level_image,
     encode_chat_message,
     encode_character_sheet_update_request,
+    encode_skill_check_request,
 )
 from queue import Empty, SimpleQueue
 from collections.abc import Callable
@@ -258,6 +259,21 @@ class GameState():
             return False
         if self.character_sheet is not None:
             self.ui_state.update_character_sheet(self.character_sheet)
+        return True
+
+    def request_skill_check(self, field_index: int) -> bool:
+        if self.exec_mode != "connect" or self.network_interface is None:
+            self.ui_state.show_join_error(
+                "Connect to the server before making a skill check."
+            )
+            return False
+        try:
+            self.network_interface.send_message(
+                encode_skill_check_request(field_index)
+            )
+        except (OSError, ValueError) as error:
+            self.ui_state.show_user_message(f"Could not send skill check: {error}")
+            return False
         return True
 
     def _set_level_image(self, image: pygame.Surface) -> None:

@@ -37,6 +37,7 @@ class ServerStateUI(StateUI):
         self._sheet_view_visible = False
         self._selected_sheet_client_id = None
         self._sheet_value_fields = {}
+        self._skill_check_buttons = {}
         self.sheet_back_button = pygame_gui.elements.UIButton(
             relative_rect=pygame.Rect(12, 10, 88, 34),
             text="Back",
@@ -167,6 +168,7 @@ class ServerStateUI(StateUI):
         if self.character_sheet_list is not None:
             self.character_sheet_list.kill()
         self._sheet_value_fields = {}
+        self._skill_check_buttons = {}
         self.character_sheet_list = pygame_gui.elements.UIScrollingContainer(
             relative_rect=pygame.Rect(0, 46, 320, 620),
             manager=self.manager,
@@ -237,8 +239,17 @@ class ServerStateUI(StateUI):
             )
             value_label.text_horiz_alignment = "left"
             value_label.rebuild()
+            skill_check_button = pygame_gui.elements.UIButton(
+                relative_rect=pygame.Rect(146, row_y, 28, 30),
+                text="X",
+                manager=self.manager,
+                container=self.character_sheet_list,
+                object_id="#skill_check_button",
+            )
+            skill_check_button.tool_tip_text = f"{field_name.title()} skill check"
+            self._skill_check_buttons[field_name] = skill_check_button
             self._sheet_value_fields[field_name] = pygame_gui.elements.UITextEntryLine(
-                relative_rect=pygame.Rect(148, row_y, 144, 30),
+                relative_rect=pygame.Rect(178, row_y, 114, 30),
                 initial_text=str(value),
                 manager=self.manager,
                 container=self.character_sheet_list,
@@ -297,6 +308,19 @@ class ServerStateUI(StateUI):
 
     def process_events(self, event) -> bool:
         event_handled = super().process_events(event)
+        if (
+            self._sheet_view_visible
+            and event.type == pygame_gui.UI_BUTTON_PRESSED
+        ):
+            network_interface = self.game_state.network_interface
+            if network_interface is not None:
+                for field_name, button in self._skill_check_buttons.items():
+                    if event.ui_element == button:
+                        field_index = CHARACTER_SHEET_FIELDS.index(field_name)
+                        network_interface.execute_skill_check(
+                            self._selected_sheet_client_id, field_index
+                        )
+                        return True
         if self._sheet_view_visible and event.type == pygame.MOUSEBUTTONDOWN:
             for field_name, field in self._sheet_value_fields.items():
                 if field.is_focused and not field.rect.collidepoint(event.pos):
